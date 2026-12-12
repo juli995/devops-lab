@@ -1,0 +1,38 @@
+# 05: POD DISRUPTION BUDGET (PDB). "Never take down more than N of my pods ON PURPOSE."
+#
+# Disruptions come in two kinds:
+#   VOLUNTARY    someone or something chose to remove pods: `kubectl drain` before node maintenance, a
+#                cluster upgrade, the cluster autoscaler removing a node. These go through the "eviction" API,
+#                which checks PDBs first and refuses if the budget would be broken.
+#   INVOLUNTARY  a node crashes, the kernel OOM-kills a container. A PDB can't prevent these; only enough
+#                replicas spread over enough nodes can.
+# Without PDBs, draining a node during an upgrade can remove every replica of an app at once.
+#
+# STEPS (needs the "spread" Deployment from 04-topology-spread.yaml. Re-apply 04 first to reset it to
+#        6 replicas spread per node, and make sure no node is still cordoned: kubectl get nodes)
+#   1. kubectl apply -f scheduling/05-pdb.yaml
+#      kubectl get pdb        ALLOWED DISRUPTIONS = currently healthy pods - minAvailable = 6 - 4 = 2
+#   2. kubectl drain sched-m02 --ignore-daemonsets --delete-emptydir-data
+#        drain = cordon the node, then evict every pod on it (what an upgrade does to each node)
+#        --ignore-daemonsets     DaemonSet pods are meant to be on every node; leave them
+#        --delete-emptydir-data  OK to delete pods with scratch "emptyDir" volumes (that data is lost)
+#      The drain evicts within the budget and WAITS whenever another eviction would go below minAvailable.
+#      The evicted pods may stay Pending (the spread rule from 04 still counts the cordoned node): look at it
+#      with kubectl get pods -o wide. Bring the node back: kubectl uncordon sched-m02
+#   3. Set minAvailable: 6 and re-apply, then drain again: it never finishes
+#      ("Cannot evict pod as it would violate the pod's disruption budget"). That is the classic
+#      "my node upgrade is stuck" problem. Press Ctrl+C, then kubectl uncordon sched-m02.
+#   4. Clean up: kubectl delete -f scheduling/05-pdb.yaml -f scheduling/04-topology-spread.yaml
+
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: spread-pdb
+  namespace: default
+spec:
+  minAvailable: 6              # at least 4 matching pods must stay up during voluntary disruptions.
+                               # Alternative: maxUnavailable: 1 (at most 1 down at a time). Use one, not both.
+                               # Either can also be a percentage, e.g. "50%"
+  selector:                    # which pods the budget protects
+    matchLabels:
+      app: spread

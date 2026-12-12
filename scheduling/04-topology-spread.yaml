@@ -1,0 +1,54 @@
+# 04: TOPOLOGY SPREAD CONSTRAINTS. Spread pods EVENLY across nodes or zones. This is the modern, more
+# flexible way to do what anti-affinity does: anti-affinity only says "at most one per node", spread says
+# "keep the counts balanced", so it works with any number of replicas.
+#
+#   maxSkew      the largest allowed difference in pod count between the fullest and emptiest domain.
+#                maxSkew 1 on 3 nodes: 2/2/2 and 3/2/2 are fine, 3/3/1 is not.
+#   topologyKey  the node label that defines the domains: per node here; in a cloud you use
+#                topology.kubernetes.io/zone, so a whole availability zone can fail and you keep 2/3 of capacity.
+#
+# STEPS
+#   1. kubectl apply -f scheduling/04-topology-spread.yaml
+#      kubectl get pods -o wide -l app=spread          Expect 2/2/2 across the 3 nodes.
+#   2. kubectl scale deploy spread --replicas=7        One node gets 3 (skew 3-2 = 1, allowed).
+#   3. Make it fail: kubectl cordon sched-m03          (cordon = mark a node "no new pods"; existing pods stay)
+#      kubectl scale deploy spread --replicas=12
+#      Some pods stay Pending: the cordoned node still counts as a domain with its 2-3 old pods, and the other
+#      two may hold at most one more each (maxSkew 1). Change whenUnsatisfiable to ScheduleAnyway, re-apply:
+#      they all run.
+#      kubectl uncordon sched-m03 when done.
+#   4. Simulate zones: label the nodes, then set topologyKey to "zone" and re-apply:
+#        kubectl label node sched zone=a; kubectl label node sched-m02 zone=b; kubectl label node sched-m03 zone=b
+#      Now the balance is between 2 "zones" (a, b), not 3 nodes: zone a alone gets about half the pods.
+#   Keep this Deployment for 05-pdb.yaml. Clean up after that: kubectl delete -f scheduling/04-topology-spread.yaml
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spread
+  namespace: default
+spec:
+  replicas: 6
+  selector:
+    matchLabels:
+      app: spread
+  template:
+    metadata:
+      labels:
+        app: spread
+    spec:
+      topologySpreadConstraints:
+        - maxSkew: 1                           # counts per domain may differ by at most 1
+          topologyKey: zone  # domain = node
+          whenUnsatisfiable: ScheduleAnyway     # HARD: leave the pod Pending rather than break the balance.
+                                               # ScheduleAnyway = SOFT: prefer balance, but always run the pod
+          labelSelector:                       # which pods are counted: this Deployment's own pods
+            matchLabels:
+              app: spread
+      containers:
+        - name: c
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi

@@ -1,0 +1,79 @@
+# 01: TAINTS and TOLERATIONS. Keep ordinary pods OFF a node (e.g. an expensive GPU node).
+#
+#   TAINT       is put on a NODE and repels pods: "don't schedule here unless you can tolerate me"
+#   TOLERATION  is put on a POD: "I can tolerate that taint"
+#   A toleration only PERMITS the pod on the node; it does not pull it there. To get "these pods only on that
+#   node, and nothing else there", combine a taint (keeps others out) with node affinity (pulls these in).
+#
+# STEPS
+#   1. Taint the third node:     kubectl taint nodes sched-m03 dedicated=gpu:NoSchedule
+#      (syntax: key=value:effect. Effects: NoSchedule = no new pods; PreferNoSchedule = avoid if possible;
+#       NoExecute = no new pods AND evict running pods that don't tolerate it)
+#   2. kubectl apply -f scheduling/01-taint-toleration.yaml
+#   3. kubectl get pods -o wide            (the NODE column shows where each pod landed)
+#      Expect: no plain-pods on sched-m03; all gpu-workload pods on sched-m03.
+#   4. Try NoExecute instead of NoSchedule: running pods without the toleration get evicted.
+#   5. Clean up: kubectl taint nodes sched-m03 dedicated=gpu:NoSchedule-     (the trailing "-" removes it)
+#                kubectl delete -f scheduling/01-taint-toleration.yaml
+#
+# The pods run registry.k8s.io/pause: a tiny container that does nothing. Perfect when you only care WHERE
+# pods are placed, not what they do. Small requests mean many fit on small nodes.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: plain-pods
+  namespace: default
+spec:
+  replicas: 6                  # 6 ordinary pods: none tolerates the taint, so none can land on sched-m03
+  selector:
+    matchLabels:
+      app: plain
+  template:
+    metadata:
+      labels:
+        app: plain
+    spec:
+      containers:
+        - name: c
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:          # requests are what the scheduler uses to decide if a pod fits a node
+              cpu: 10m
+              memory: 8Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gpu-workload
+  namespace: default
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: gpu
+  template:
+    metadata:
+      labels:
+        app: gpu
+    spec:
+      tolerations:             # "I can live with this taint". Must match the taint's key, value and effect
+        - key: dedicated
+          operator: Equal      # Equal = key AND value must match. (Exists = only the key must match)
+          value: gpu
+          effect: NoSchedule
+      affinity:                # the toleration lets these pods onto sched-m03; this affinity makes them go ONLY there
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:   # a HARD rule (explained in 02-node-affinity.yaml)
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname   # a label every node has automatically: its own name
+                    operator: In
+                    values: [sched-m03]
+      containers:
+        - name: c
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi

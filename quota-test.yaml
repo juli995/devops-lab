@@ -1,0 +1,28 @@
+# quota-test.yaml: two pods that test the rules in quota.yaml. Apply quota.yaml first.
+#   kubectl apply -f quota-test.yaml
+# One is rejected, one is accepted. See the README (section 4) for why.
+
+apiVersion: v1
+kind: Pod                      # a bare Pod (no Deployment): nothing recreates it if it dies. Fine for a test
+metadata:
+  name: greedy
+  namespace: team-a            # the namespace with the quota and LimitRange
+spec:
+  containers:
+    - name: greedy
+      image: nginx:1.27-alpine
+      resources:
+        requests:
+          memory: 3Gi          # asks for 3 GiB. Note what it does NOT set: limits.
+                               # Work out which rule rejects it before reading the README.
+          limits: 3Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: modest
+  namespace: team-a
+spec:
+  containers:
+    - name: modest
+      image: nginx:1.27-alpine # no `resources` at all. The LimitRange fills them in

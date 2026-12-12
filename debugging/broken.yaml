@@ -1,0 +1,141 @@
+# DEBUGGING DOJO. Do not read this file before trying. Answers are at the bottom.
+#   kubectl apply -f debugging/broken.yaml        then follow README section 7
+#
+# Unlike the other files, the cases below have NO line-by-line comments: a comment next to the broken
+# line would give the answer away. Instead, this glossary explains every field the file uses. Read it
+# first, then debug with kubectl only, and come back to the YAML afterwards to confirm what you found.
+#
+# FIELD GLOSSARY
+#   kind: Namespace                  a folder for objects; the whole dojo lives in "dojo" so you can delete it in one go
+#   kind: Pod                        a bare pod: one or more containers that run together. No Deployment, so nothing
+#                                    recreates it if deleted (the kubelet still restarts its crashed containers)
+#   metadata.labels                  key/value tags on an object. Services and other objects FIND pods by their labels
+#   containers[].name                the container's name inside the pod (used by kubectl logs -c / debug --target)
+#   containers[].image               what to download and run: registry/name:tag (no registry = Docker Hub)
+#   containers[].command             replaces the image's default start command. ["sh", "-c", "..."] runs a shell script
+#   containers[].env                 environment variables for the process
+#     valueFrom.secretKeyRef         take the value from a key inside a Secret object instead of writing it here
+#   containers[].ports               which port the app listens on (informational)
+#   resources.requests               what the scheduler reserves on a node; a pod only lands where its requests fit.
+#                                    cpu in cores ("1" = 1 core, 10m = 1% of a core), memory in Mi/Gi
+#   resources.limits.memory          the hard ceiling: above it the kernel kills the container (OOMKilled)
+#   readinessProbe                   "can this pod take traffic?" While it fails: pod shows 0/1 READY, Services skip it
+#   livenessProbe                    "is this process alive?" When it fails failureThreshold times: kubelet RESTARTS
+#                                    the container
+#     httpGet { path, port }         the probe calls http://<pod-ip>:<port><path>; status 200-399 = success
+#     initialDelaySeconds / periodSeconds / failureThreshold
+#                                    wait before the first check / time between checks / failures in a row before acting
+#   kind: Service                    a stable name and virtual IP in front of pods
+#     spec.selector                  the Service sends traffic to every Ready pod whose labels match ALL of these
+#     ports[].port / targetPort      the port clients call on the Service / the port it forwards to on the pod
+apiVersion: v1
+kind: Namespace
+metadata: { name: dojo }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: alpha, namespace: dojo, labels: { case: alpha } }
+spec:
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sh", "-c", "echo starting; [ -n \"$DATABASE_URL\" ] || { echo 'FATAL: DATABASE_URL not set' >&2; exit 1; }; sleep 3600"]
+      resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { memory: 32Mi } }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: bravo, namespace: dojo, labels: { case: bravo } }
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27-alpine-typo
+      resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { memory: 64Mi } }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: charlie, namespace: dojo, labels: { case: charlie } }
+spec:
+  containers:
+    - name: worker
+      image: python:3.12-alpine
+      command: ["python", "-c", "import time; print('loading cache', flush=True); data = bytearray(200*1024*1024); time.sleep(3600)"]
+      resources: { requests: { cpu: 10m, memory: 32Mi }, limits: { memory: 64Mi } }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: delta, namespace: dojo, labels: { case: delta, app: delta } }
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27-alpine
+      ports: [{ containerPort: 80 }]
+      readinessProbe: { httpGet: { path: /, port: 8080 }, periodSeconds: 5 }
+      resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { memory: 64Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: delta, namespace: dojo }
+spec:
+  selector: { app: delta }
+  ports: [{ port: 80, targetPort: 80 }]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: echo, namespace: dojo, labels: { case: echo } }
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27-alpine
+      livenessProbe: { httpGet: { path: /healthz, port: 80 }, initialDelaySeconds: 5, periodSeconds: 5, failureThreshold: 2 }
+      resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { memory: 64Mi } }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: foxtrot, namespace: dojo, labels: { case: foxtrot } }
+spec:
+  containers:
+    - name: big
+      image: registry.k8s.io/pause:3.10
+      resources: { requests: { cpu: "50", memory: 16Mi } }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: golf, namespace: dojo, labels: { case: golf } }
+spec:
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sh", "-c", "sleep 3600"]
+      env:
+        - name: API_KEY
+          valueFrom: { secretKeyRef: { name: payment-credentials, key: api-key } }
+      resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { memory: 32Mi } }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: hotel, namespace: dojo, labels: { case: hotel, app: hotel-web } }
+spec:
+  containers:
+    - name: web
+      image: nginx:1.27-alpine
+      resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { memory: 64Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: hotel, namespace: dojo }
+spec:
+  selector: { app: hotel }
+  ports: [{ port: 80, targetPort: 80 }]
+# ---------------------------------------------------------------------------
+# ANSWERS
+# alpha   CrashLoopBackOff. logs --previous shows "DATABASE_URL not set". Missing config, exit code 1.
+# bravo   ErrImagePull / ImagePullBackOff. describe -> Events: tag not found. Typo in image tag.
+# charlie OOMKilled (exit code 137). describe -> Last State: Terminated, Reason: OOMKilled. Limit 64Mi < 200Mi used.
+# delta   Running but 0/1 READY. Readiness probe hits 8080, nginx listens on 80. Service delta has NO endpoints
+#         (kubectl get endpointslices -n dojo), so traffic never reaches it. "Pod is up but the app is down".
+# echo    Running, RESTARTS keep climbing. Liveness probe /healthz returns 404, kubelet kills the container.
+#         Lesson: a wrong liveness probe causes restart loops; liveness should be cheap and not depend on downstreams.
+# foxtrot Pending. describe -> "0/N nodes are available: Insufficient cpu". Requests 50 CPUs. Scheduler cannot fit it.
+# golf    CreateContainerConfigError. Secret payment-credentials does not exist.
+# hotel   Pod is perfectly healthy, Service has no endpoints: selector app=hotel vs label app=hotel-web.
+#         The quietest bug of all: nothing is red, requests just time out.

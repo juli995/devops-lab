@@ -1,0 +1,68 @@
+# 03: POD AFFINITY and ANTI-AFFINITY. Place pods relative to OTHER PODS, not relative to node labels.
+#
+#   podAntiAffinity  "keep away from pods with label X":  spread replicas so one node crash can't take all of them
+#   podAffinity      "stay close to pods with label X":   e.g. next to a cache, for lower latency
+#   topologyKey      what "close" means: a node label that defines the groups ("domains") to compare:
+#                      kubernetes.io/hostname       = per node
+#                      topology.kubernetes.io/zone  = per availability zone (cloud)
+#
+# STEPS
+#   1. kubectl apply -f scheduling/03-pod-anti-affinity.yaml
+#   2. kubectl get pods -o wide -l app=ha-api      (-l filters by label)
+#      Expect: 3 pods Running, one per node, and the 4th Pending. With 3 nodes and "never two on one node",
+#      a 4th replica has nowhere to go.
+#   3. kubectl describe pod <the Pending one>   read the Events at the bottom: the scheduler explains why
+#      (something like "0/3 nodes are available: 3 node(s) didn't match pod anti-affinity rules").
+#   4. Change `required...` to `preferred...` (it then needs a weight and podAffinityTerm, like the podAffinity
+#      block below) and re-apply: the 4th pod now schedules by doubling up on one node.
+#      Renaming the key alone fails: "strict decoding error: unknown field ...preferredDuring...[0].topologyKey".
+#      The two lists have different item shapes:
+#        required:  each item IS the rule            preferred:  each item is { weight, podAffinityTerm: <the rule> }
+#      Replace the whole `requiredDuring...` block (5 lines) with:
+#          preferredDuringSchedulingIgnoredDuringExecution:
+#            - weight: 100                     # 1-100: how much this preference counts in the node's score
+#              podAffinityTerm:                # the same rule as before, one level deeper
+#                topologyKey: kubernetes.io/hostname
+#                labelSelector:
+#                  matchLabels:
+#                    app: ha-api
+#   5. Clean up: kubectl delete -f scheduling/03-pod-anti-affinity.yaml
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ha-api
+  namespace: default
+spec:
+  replicas: 4                  # one more than the number of nodes, on purpose
+  selector:
+    matchLabels:
+      app: ha-api
+  template:
+    metadata:
+      labels:
+        app: ha-api            # the anti-affinity rule below looks for this same label: "avoid my own siblings"
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:   # HARD: never break this rule
+            - topologyKey: kubernetes.io/hostname           # the domain is a single node...
+              labelSelector:                                # ...and it must not already run a pod with...
+                matchLabels:
+                  app: ha-api                               # ...this label. So: at most one ha-api per node
+        podAffinity:           # SOFT attraction: prefer nodes that already run a pod labelled app=cache.
+                               # No such pods exist in this exercise, so it has no effect. It is here to show the syntax.
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 50       # 1-100, adds to the score of matching nodes
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname         # "close" = on the same node
+                labelSelector:
+                  matchLabels:
+                    app: cache
+      containers:
+        - name: c
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi

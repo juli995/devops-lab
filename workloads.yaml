@@ -1,0 +1,313 @@
+# workloads.yaml: one example of each workload type, so you can compare how they behave.
+#   kubectl apply -f workloads.yaml
+#
+# HOW TO READ ANY KUBERNETES YAML
+#   Every object has the same four top-level parts:
+#     apiVersion  which version of the API defines this kind (like a namespace + version in .NET)
+#                 Format: <group>/<version>, e.g. apps/v1 = group "apps", version "v1".
+#                 The original Kubernetes objects (Pod, Service, Namespace, ConfigMap, Secret, Node...)
+#                 predate groups. They form the "core" group, which has no name, so it's just "v1".
+#                 Everything added later got a named group: apps/v1 (Deployment...), batch/v1 (Job),
+#                 rbac.authorization.k8s.io/v1, policy/v1, networking.k8s.io/v1, and CRDs such as
+#                 argoproj.io/v1alpha1. List them all: `kubectl api-resources` (APIVERSION column).
+#                 Versions: v1alpha1 (experimental) -> v1beta1 (mostly stable) -> v1 (stable).
+#     kind        the type of object (Pod, Deployment, Service...)
+#     metadata    its name, namespace and labels: how you and other objects refer to it
+#     spec        the DESIRED state: what you want. Kubernetes adds `status` (the ACTUAL state) itself.
+#   `---` separates objects, so one file can hold many.
+#   `{ a: 1, b: 2 }` and `[x, y]` are just compact YAML for a map and a list; they mean the same as the
+#   indented form. The lab's other folders use the compact form a lot.
+
+# ----------------------------------------------------------------------------------------------------
+# NAMESPACE: a folder for objects. Names must be unique inside a namespace, and quotas, RBAC and
+# NetworkPolicies are applied per namespace. Deleting it deletes everything inside.
+# ----------------------------------------------------------------------------------------------------
+apiVersion: v1                 # core API group (the oldest objects have no group, just "v1")
+kind: Namespace
+metadata:
+  name: workloads              # every object below says `namespace: workloads` to live in here
+---
+# ----------------------------------------------------------------------------------------------------
+# DEPLOYMENT: for stateless apps (web APIs, frontends). Replicas are interchangeable: any of them can
+# serve any request, so Kubernetes may kill and replace them freely. This is what most apps use.
+# Chain of ownership: Deployment -> ReplicaSet (one per version) -> Pods.
+#   The Deployment never creates pods itself. It creates a ReplicaSet, whose only job is "keep N pods
+#   matching this template", and the ReplicaSet creates the pods.
+#   "Version" = a version of the pod TEMPLATE below. Change the template (e.g. the image) and the
+#   Deployment creates a SECOND ReplicaSet, then scales the new one up and the old one down: that's the
+#   rolling update. The old ReplicaSet stays, at 0 pods, so `kubectl rollout undo` just scales it back up.
+#   ANY change under `template:` counts (image, env vars, resources, probes, labels), not just the image.
+#   Changes outside it (replicas, strategy) don't: scaling 3 -> 5 reuses the same ReplicaSet.
+#   Gotcha: editing a ConfigMap the pods read is NOT a template change, so nothing restarts. Use
+#   `kubectl rollout restart` (it adds a timestamp annotation to the template) or Kustomize's
+#   configMapGenerator (new name per content -> the template changes).
+#   `kubectl rollout history deploy/web -n workloads` lists the versions ("revisions").
+#   (revisionHistoryLimit, default 10, sets how many old ReplicaSets are kept.)
+#   Each object has an ownerReference to its parent, so deleting the Deployment deletes its
+#   ReplicaSets, and they delete their pods (the "garbage collector").
+#   Pod names show the chain: web-7d4b9c8f6d-x2k9p = Deployment "web" + template hash + random suffix.
+#   See it: `kubectl get deploy,rs,pods -n workloads`
+# ----------------------------------------------------------------------------------------------------
+apiVersion: apps/v1            # Deployments live in the "apps" API group
+kind: Deployment
+metadata:
+  name: web
+  namespace: workloads
+spec:
+  replicas: 3                  # keep 3 pods running at all times; if one dies, a new one is created
+  strategy:                    # how to replace pods when you change the template (e.g. a new image)
+    type: RollingUpdate        # replace gradually. The alternative, Recreate, kills all old pods first (downtime)
+    rollingUpdate:
+      maxSurge: 1              # at most 1 pod ABOVE the desired 3 during the update (so up to 4 exist)
+      maxUnavailable: 0        # never go below 3 ready pods: a new pod must be Ready before an old one is removed
+                               # => zero downtime, at the cost of needing room for 1 extra pod
+  selector:                    # which pods this Deployment owns: those carrying these labels...
+    matchLabels:
+      app: web
+  template:                    # ...and this is the blueprint for creating them
+    metadata:
+      labels:
+        app: web               # MUST match the selector above, or the API rejects the Deployment
+    spec:                      # from here on: a Pod spec, the same as in a standalone Pod
+      containers:              # a pod can have several containers; they share one IP and can share volumes
+        - name: web            # container name, used by `kubectl logs -c` and `kubectl set image`
+          image: nginx:1.27-alpine   # registry/name:tag. No registry means Docker Hub. Pin the tag, never `latest`
+          ports:
+            - containerPort: 80      # mostly documentation: says the app listens on 80. Does not open or block anything
+          resources:
+            requests:          # what the scheduler RESERVES on a node. Used to decide where the pod fits.
+                               # It's bookkeeping, not measurement: the scheduler adds up the REQUESTS of the
+                               # pods already on a node (not their real usage) and places the pod only where
+                               # free = allocatable - sum(requests) is big enough. No node fits -> Pending.
+                               # See a node's sums: `kubectl describe node <name>` -> "Allocated resources".
+              cpu: 20m         # 20 millicores = 2% of one CPU core (1000m = 1 core, so "0.5" = 500m).
+                               # A minimum, not a cap: the container may use MORE CPU when the node has spare.
+                               # When CPU is contested, each container gets a share in proportion to its request
+              memory: 32Mi     # 32 mebibytes (Mi = 1024*1024 bytes; M would be 1000*1000).
+                               # Also used to pick victims: when a node runs low on memory, pods using more than
+                               # their request are evicted first
+            limits:            # the hard ceiling enforced at runtime
+              memory: 64Mi     # exceed this and the kernel kills the container (OOMKilled, exit code 137)
+                               # No CPU limit on purpose: CPU over the limit is only throttled, and throttling
+                               # often hurts latency more than it helps. Many teams set CPU requests only.
+          readinessProbe:      # "can this pod take traffic?" Until it passes, the pod is not Ready:
+                               # Services skip it, and the rolling update waits for it
+            httpGet:
+              path: /          # kubelet sends GET http://<pod-ip>:80/ ; any 200-399 response = success
+              port: 80
+            periodSeconds: 5   # check every 5 seconds, for the container's WHOLE life, not just at startup.
+                               # The kubelet on the pod's node sends it (no one else). See it in the logs:
+                               # `kubectl logs deploy/web -n workloads` shows "GET / ... kube-probe/1.xx" every 5s.
+                               # Defaults not written here: timeoutSeconds 1, failureThreshold 3,
+                               # successThreshold 1. So 3 failures in a row (~15s) -> pod NotReady -> removed
+                               # from the Service's endpoints (no traffic), but NOT restarted. When it passes
+                               # again, traffic comes back.
+                               # Siblings: livenessProbe (fails -> container RESTARTED) and startupProbe (runs
+                               # only until the first success, holding the other two off for slow starters).
+---
+# ----------------------------------------------------------------------------------------------------
+# STATEFULSET: for apps where each replica is NOT interchangeable (databases, Kafka, Elasticsearch).
+# Each pod gets a stable name (db-0, db-1), its own disk that follows it, and pods start and stop in
+# order. Needs a "headless" Service (below) so each pod gets its own DNS name.
+#
+# THE PROBLEM IT SOLVES, IN PLAIN WORDS
+#   A Deployment's pods are anonymous and disposable: web-7d4b9c8f6d-x2k9p dies, web-7d4b9c8f6d-q8m4z
+#   replaces it, nobody cares, because no pod keeps anything. Pods also lose their files when they die:
+#   a container's disk is thrown away with it.
+#   A database can't work like that. Its replicas are NOT the same: one is the primary (takes writes),
+#   the others copy from it. Each has its OWN data files. And clients must reach a SPECIFIC one ("send
+#   writes to the primary"), not a random one.
+#   A StatefulSet gives each pod three things a Deployment doesn't:
+#     1. A fixed NAME: db-0, db-1. If db-1 dies, the replacement is called db-1 again, not something random.
+#     2. Its OWN DISK: db-0 always gets disk data-db-0, db-1 always gets data-db-1, even after a restart.
+#     3. A fixed DNS ADDRESS: db-0.db.workloads.svc.cluster.local always reaches db-0 (via the Service below).
+#   Plus an order: db-0 starts first, db-1 only once db-0 is Ready (the primary first, then the replicas).
+#   .NET comparison: think of a SQL Server Always On group. SQL01 is the primary, SQL02 the secondary,
+#   each with its own .mdf files, and the app connects to a specific listener/name. You'd never let a
+#   load balancer send writes to a random one, or give SQL02 a fresh empty disk after a reboot.
+#
+# WHAT IT DOES NOT DO
+#   It doesn't make the database replicate. The two Redis pods below are two separate, unrelated Redis
+#   servers: setting up "db-1 copies db-0" is Redis' own config. In real life you use a Helm chart or an
+#   "operator" (e.g. CloudNativePG for Postgres) that sets that up, or simply a managed database (Azure
+#   SQL, RDS), which is what most teams do.
+#
+# ON AKS/EKS: STATEFULSET OR MANAGED DATABASE?
+#   Production data you can't lose (orders, users): usually the cloud's managed service (Azure SQL,
+#   Azure Database for PostgreSQL, RDS/Aurora, Cosmos DB, Azure Managed Redis, ElastiCache). You pay
+#   more, but backups, point-in-time restore, zone failover and patching are the provider's job.
+#   StatefulSets are still common for:
+#     - tools that keep their own data: Prometheus, Alertmanager, Loki, Tempo, Kafka, Elasticsearch.
+#       In this lab, Prometheus and Alertmanager run as StatefulSets (prometheus-...-0), as does Loki.
+#     - dev/test and per-PR environments: a throwaway Postgres pod is cheaper and faster than a PaaS
+#       instance per branch.
+#     - teams that must run anywhere (on-prem, air-gapped, multi-cloud), usually through an operator.
+#   A cache you can lose doesn't even need a StatefulSet: the shop's redis-cart (gitops/apps/boutique)
+#   is a plain Deployment with a throwaway volume. A restart only empties the shopping carts.
+#
+# THE STORAGE WORDS (used in volumeClaimTemplates below)
+#   PersistentVolumeClaim (PVC) = a request: "I need 100Mi of disk". Lives in the namespace, like a pod.
+#   PersistentVolume (PV)       = the actual disk that satisfies the request (an Azure Disk, an EBS volume,
+#                                 a folder on a node in minikube). Cluster-wide.
+#   StorageClass                = which kind of disk to create on demand. `kubectl get storageclass`;
+#                                 minikube's default is "standard".
+#   Flow: the StatefulSet creates a PVC per pod -> the StorageClass creates a PV for it -> the PVC is
+#   "Bound" to that PV -> the pod mounts it. Like a connection string (PVC) vs the database it points at (PV).
+# ----------------------------------------------------------------------------------------------------
+apiVersion: v1
+kind: Service                  # a Service gives a set of pods one stable name/address (pods come and go, IPs change)
+metadata:
+  name: db
+  namespace: workloads
+spec:
+  clusterIP: None              # "headless": no virtual IP and no load balancing. Instead DNS returns the pod IPs,
+                               # and each StatefulSet pod gets its own name: db-0.db.workloads.svc.cluster.local
+                               # A database client needs that: it must reach the primary, not a random replica
+  selector:
+    app: db                    # the pods this Service points at (matched by label)
+  ports:
+    - port: 6379               # Redis' port
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  namespace: workloads
+spec:
+  serviceName: db              # the headless Service above, which provides the per-pod DNS names
+  replicas: 2                  # creates db-0, waits until it is Ready, then creates db-1 (ordered)
+  selector:
+    matchLabels:
+      app: db
+  template:
+    metadata:
+      labels:
+        app: db
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          volumeMounts:        # WHERE a volume appears inside this container. It never creates storage itself.
+                               # Volumes always take two steps, linked by NAME:
+                               #   1. the pod declares a volume (WHAT: a disk, a ConfigMap, a scratch folder...)
+                               #      normally under spec.template.spec.volumes
+                               #   2. a container mounts it by that name at a path (WHERE)
+                               # Here step 1 is volumeClaimTemplates below: for every pod, the StatefulSet creates
+                               # a PVC and adds a volume named "data" to the pod for you. That's why this pod
+                               # spec has no `volumes:` section. Compare gitops/apps/aiops/alert-explainer.yaml:
+                               # a normal `volumes:` entry (a ConfigMap) mounted at /code.
+            - name: data       # mount the volume named "data" (created from the template below)...
+              mountPath: /data #   ...at /data inside the container, where Redis writes its files
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+  volumeClaimTemplates:        # one PersistentVolumeClaim PER POD: data-db-0, data-db-1.
+                               # If db-1 is rescheduled, it gets data-db-1 back: its data follows its identity.
+                               # The claims are kept even if you delete the StatefulSet (data safety by default).
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce      # the disk can be mounted read-write by one node at a time (typical for block disks)
+        resources:
+          requests:
+            storage: 100Mi     # disk size. No storageClassName given, so the default StorageClass is used.
+                               # In minikube that's "standard", which just creates a folder on a node
+                               # (/tmp/hostpath-provisioner/...). Lab caveat: that folder isn't tied to a
+                               # node, so on this 3-node cluster a db-1 that moves to another node finds an
+                               # empty folder there. A real cloud disk (Azure Disk, EBS) is detached and
+                               # re-attached to the new node, so the data truly follows the pod.
+---
+# ----------------------------------------------------------------------------------------------------
+# DAEMONSET: exactly one pod on every node (or every matching node). Used for per-node agents: log
+# collectors, metrics exporters, the CNI itself. Add a node and it gets a pod automatically.
+# ----------------------------------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-agent
+  namespace: workloads
+spec:                          # note: no `replicas`. The number of nodes decides how many pods exist
+  selector:
+    matchLabels:
+      app: node-agent
+  template:
+    metadata:
+      labels:
+        app: node-agent
+    spec:
+      tolerations:
+        - operator: Exists     # tolerate EVERY taint (no key given = all keys), so it also runs on tainted
+                               # nodes such as the control plane. Agents usually need to be everywhere.
+      containers:
+        - name: agent
+          image: busybox:1.36  # a tiny image with basic Unix tools
+          command:             # replaces the image's default start command
+            - sh
+            - -c
+            - while true; do echo agent on $NODE; sleep 60; done   # print a line every minute, forever
+          env:
+            - name: NODE       # environment variable NODE inside the container...
+              valueFrom:
+                fieldRef:      # ...filled from the pod's own spec (the "downward API")
+                  fieldPath: spec.nodeName   # = the node this pod runs on. Check: kubectl logs <pod>
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              memory: 16Mi
+---
+# ----------------------------------------------------------------------------------------------------
+# JOB: run a task to completion, then stop (DB migrations, batch processing, one-off scripts).
+# Unlike a Deployment, a pod that exits successfully is NOT restarted: success means done.
+# ----------------------------------------------------------------------------------------------------
+apiVersion: batch/v1           # Jobs and CronJobs live in the "batch" API group
+kind: Job
+metadata:
+  name: migrate
+  namespace: workloads
+spec:
+  backoffLimit: 2              # retry up to 2 times on failure, then mark the Job Failed (default is 6)
+  template:
+    spec:
+      restartPolicy: Never     # on failure, don't restart the container in place; the Job creates a NEW pod
+                               # (you keep the failed pod's logs to look at). A Job may not use "Always"
+      containers:
+        - name: migrate
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - echo running migration; sleep 5; echo done   # pretend work; exit code 0 = success
+---
+# ----------------------------------------------------------------------------------------------------
+# CRONJOB: creates a Job on a schedule (backups, nightly reports, cleanup). CronJob -> Job -> Pod.
+# ----------------------------------------------------------------------------------------------------
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: report
+  namespace: workloads
+spec:
+  schedule: "*/1 * * * *"      # standard cron syntax: minute hour day-of-month month day-of-week.
+                               # "*/1 * * * *" = every minute (only so you see it quickly). Times are in the
+                               # cluster's time zone (usually UTC) unless you set `timeZone:`
+  successfulJobsHistoryLimit: 2      # keep only the last 2 finished Jobs, so old ones don't pile up
+  concurrencyPolicy: Forbid    # if the previous run is still going, SKIP this run instead of starting a second one
+                               # (important for e.g. backups that must not overlap)
+  jobTemplate:                 # the Job to create each time; inside it, the same fields as the Job above
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure   # on failure, restart the container inside the same pod
+          containers:
+            - name: report
+              image: busybox:1.36
+              command:
+                - sh
+                - -c
+                - date; echo report generated

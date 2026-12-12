@@ -1,0 +1,65 @@
+# quota.yaml: stop one team (namespace) from using up the whole cluster.
+#   kubectl apply -f quota.yaml
+#
+# Two objects that work together:
+#   ResourceQuota  a ceiling for the namespace AS A WHOLE (sum of all its pods)
+#   LimitRange     rules and defaults for EACH container individually
+# Both are checked at ADMISSION: when you create a pod, before it is stored. A pod that breaks a rule is
+# rejected with an error right away; it never exists, never goes Pending.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: team-a                 # pretend this namespace belongs to one team
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: team-a-quota
+  namespace: team-a            # a quota only applies to the namespace it lives in
+spec:
+  hard:                        # the maximums; `kubectl describe quota -n team-a` shows Used vs Hard
+    requests.cpu: "1"          # all pods together may REQUEST at most 1 CPU core
+    requests.memory: 1Gi       # ...and at most 1 GiB of memory requests
+    limits.cpu: "2"            # the sum of all CPU LIMITS may be at most 2 cores
+    limits.memory: 2Gi         # the sum of all memory limits may be at most 2 GiB
+    pods: "10"                 # at most 10 pods exist at once
+    services.loadbalancers: "0"      # no Services of type LoadBalancer (in a cloud, each one costs money)
+    persistentvolumeclaims: "2"      # at most 2 disks claimed
+    # These are TOTALS for the whole namespace, not per pod. Example: two pods each requesting cpu 1 + 1Gi
+    # would need 2 cores + 2Gi of requests together, so the first fits and the second is rejected
+    # ("exceeded quota ... used: requests.cpu=1, limited: requests.cpu=1"). In THIS namespace even the first
+    # one fails, because the LimitRange below allows at most 512Mi per container.
+    # Two pods that DO fit: each requests cpu 500m + memory 512Mi, limits cpu 1 + memory 512Mi
+    # -> requests 1 core + 1Gi, limits 2 cores + 1Gi in total.
+    # Side effect worth knowing: once a quota limits requests.* or limits.*, every new pod MUST state those
+    # values, or it is rejected. The LimitRange below fills them in for pods that don't.
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: team-a-defaults
+  namespace: team-a
+spec:
+  limits:
+    - type: Container          # these rules apply to each container (other types: Pod, PersistentVolumeClaim)
+      # Naming trap: `default` = the default LIMITS, `defaultRequest` = the default REQUESTS. Each fills in
+      # only what the container left empty:
+      #   sets nothing              -> gets both: requests 50m/64Mi, limits 200m/128Mi
+      #   sets only requests        -> gets the default LIMITS. If its request is bigger than 128Mi it's
+      #                                rejected ("must be less than or equal to memory limit of 128Mi")
+      #   sets only limits          -> its requests become EQUAL TO ITS LIMITS (a built-in Kubernetes rule
+      #                                that runs first), so defaultRequest is not used
+      #   sets both                 -> nothing filled in; only `max` below is checked
+      # If you leave defaultRequest out of a LimitRange, it is set to the same values as `default`.
+      default:                 # a container with no LIMITS gets these limits written into it
+        cpu: 200m
+        memory: 128Mi
+      defaultRequest:          # a container with no REQUESTS gets these requests
+        cpu: 50m
+        memory: 64Mi
+      max:                     # no single container may request or be limited above this
+        cpu: "1"
+        memory: 512Mi
+      # The defaults are written into the pod when it is created. They do not show in your YAML, only in
+      # the stored object: kubectl get pod <name> -o yaml

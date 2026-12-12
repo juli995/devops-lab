@@ -1,0 +1,80 @@
+# 02: NODE SELECTOR and NODE AFFINITY. Pull pods TOWARDS nodes with certain labels (SSD disks, a zone,
+# a VM size). The opposite direction from taints: affinity attracts, taints repel.
+#
+#   nodeSelector   the simplest form: "only nodes that have ALL these labels". Always a hard rule.
+#   nodeAffinity   the full version: hard OR soft rules, and operators In, NotIn, Exists, DoesNotExist, Gt, Lt.
+#
+# STEPS
+#   1. Label the second node:   kubectl label node sched-m02 disktype=ssd
+#      (nodes carry labels like any object. See them: kubectl get nodes --show-labels)
+#   2. kubectl apply -f scheduling/02-node-affinity.yaml
+#   3. kubectl get pods -o wide
+#      Expect: all "ssd-only" pods on sched-m02. "prefer-ssd" mostly on sched-m02, but it may also use
+#      other nodes, because preference is only one factor in the scheduler's scoring.
+#   4. Remove the label:  kubectl label node sched-m02 disktype-
+#      Running pods stay where they are ("IgnoredDuringExecution"). Delete an ssd-only pod: its
+#      replacement stays Pending, because no node matches any more.
+#   5. Clean up: kubectl delete -f scheduling/02-node-affinity.yaml
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ssd-only
+  namespace: default
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ssd-only
+  template:
+    metadata:
+      labels:
+        app: ssd-only
+    spec:
+      nodeSelector:            # HARD rule: only nodes labelled disktype=ssd. No such node = pod stays Pending
+        disktype: ssd
+      containers:
+        - name: c
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prefer-ssd
+  namespace: default
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: prefer-ssd
+  template:
+    metadata:
+      labels:
+        app: prefer-ssd
+    spec:
+      affinity:
+        nodeAffinity:
+          # The long names say exactly what they do:
+          #   required...  = HARD: a node must match, or the pod is not scheduled
+          #   preferred... = SOFT: matching nodes score higher, but any node is acceptable
+          #   ...DuringScheduling      = only checked when the pod is placed
+          #   ...IgnoredDuringExecution = if node labels change later, running pods are NOT moved
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 80       # 1-100: how much this preference adds to a node's score. Matters when you
+                               # have several preferences and they compete
+              preference:
+                matchExpressions:
+                  - key: disktype
+                    operator: In       # the label's value must be one of the values listed
+                    values: [ssd]
+      containers:
+        - name: c
+          image: registry.k8s.io/pause:3.10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi

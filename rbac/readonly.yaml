@@ -1,0 +1,52 @@
+# readonly.yaml: give an identity read-only access to one namespace. Apply quota.yaml first (it creates team-a).
+#   kubectl apply -f rbac/readonly.yaml
+#
+# RBAC (Role-Based Access Control) answers "may WHO do WHAT on WHICH objects, WHERE?" in 3 parts:
+#   WHO    a subject: a User or Group (people, from your identity provider, e.g. Entra ID groups via OIDC)
+#          or a ServiceAccount (an identity for pods and pipelines)
+#   WHAT   a Role (one namespace) or ClusterRole (whole cluster): a list of allowed verbs on resources
+#   LINK   a RoleBinding / ClusterRoleBinding: gives a Role to subjects
+# Everything is allow-only. There is no "deny" rule: whatever is not granted is forbidden.
+# Comparable to ASP.NET Core: the Role is a policy, the binding is assigning users/groups to it.
+
+apiVersion: v1
+kind: ServiceAccount           # WHO: an identity that lives in a namespace. Pods run as one (default: "default")
+metadata:
+  name: viewer
+  namespace: team-a
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role                     # WHAT: a set of permissions, valid only inside its namespace
+metadata:
+  name: pod-reader
+  namespace: team-a
+rules:
+  - apiGroups: [""]            # "" = the core API group (Pods, Services, ConfigMaps, Secrets, Events...)
+    resources:
+      - pods
+      - pods/log               # a "subresource": needed separately for `kubectl logs`
+      - services
+      - configmaps
+      - events
+      # secrets deliberately NOT listed: whoever can read Secrets can read every password in the namespace
+    verbs: [get, list, watch]  # read-only verbs: get = one object, list = all of them, watch = stream changes.
+                               # Write verbs would be create, update, patch, delete
+  - apiGroups: [apps]          # Deployments and ReplicaSets live in the "apps" group, so they need their own rule
+    resources: [deployments, replicasets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding              # LINK: gives the Role to subjects, inside this namespace
+metadata:
+  name: viewer-pod-reader
+  namespace: team-a
+subjects:                      # WHO gets the permissions (a list: you can bind several)
+  - kind: ServiceAccount
+    name: viewer
+    namespace: team-a
+  # In a real company you bind GROUPS from your identity provider, never individual people:
+  # - { kind: Group, name: "team-a-developers", apiGroup: rbac.authorization.k8s.io }
+roleRef:                       # WHICH Role. Cannot be changed later: delete and recreate the binding instead
+  kind: Role
+  name: pod-reader
+  apiGroup: rbac.authorization.k8s.io

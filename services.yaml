@@ -1,0 +1,86 @@
+# services.yaml: give the `web` Deployment from workloads.yaml a stable address, inside and outside the cluster.
+#   kubectl apply -f workloads.yaml      (first: the pods these Services point at)
+#   kubectl apply -f services.yaml
+#
+# THE PROBLEM A SERVICE SOLVES
+#   Pods are disposable: every new pod gets a new IP, and a rolling update replaces all of them. A client
+#   (the frontend calling an API, say) can't keep a list of pod IPs up to date. A Service is a STABLE
+#   front door: one name and one IP that never change, which forward to whichever pods are currently
+#   healthy. It's not a workload: it runs nothing. It's a rule that kube-proxy turns into
+#   network configuration on every node.
+#   .NET comparison: like a load balancer in front of your App Service instances, plus a DNS name for it.
+#
+# HOW IT FINDS ITS PODS: by LABEL, not by name
+#   selector: { app: web } = "all pods carrying the label app=web, in this namespace". Kubernetes keeps
+#   the matching pods' IPs in EndpointSlice objects, each with a `ready` flag (= readinessProbe passing).
+#   Traffic only goes to the ready ones. Pods come and go, the list follows by itself.
+#   `kubectl describe endpointslice -n workloads` shows each IP with Ready: true/false.
+#
+# THE TYPES (each one builds on the previous)
+#   ClusterIP     (default) a virtual IP reachable only INSIDE the cluster. For service-to-service calls.
+#   NodePort      ClusterIP + a port (30000-32767) opened on EVERY node: <any node IP>:<nodePort> reaches it.
+#   LoadBalancer  NodePort + the cloud creates a real load balancer with a public/private IP (Azure LB,
+#                 AWS NLB) in front of the nodes. On AKS/EKS this is how you expose a Service directly.
+#                 On minikube nothing creates it (stays <pending>) unless you run `minikube tunnel`.
+#   Headless      clusterIP: None. No virtual IP; DNS returns the pod IPs themselves. Used by
+#                 StatefulSets (see the `db` Service in workloads.yaml).
+#   ExternalName  just a DNS alias to an outside name (e.g. a managed database's hostname). No pods involved.
+#
+# THREE KINDS OF IP (don't mix them up). Values from the sched cluster:
+#   Node IP     a real machine's address on the network: 192.168.58.2/.3/.4 (`kubectl get nodes -o wide`,
+#               INTERNAL-IP). On AKS: an address in your VNet subnet. Reachable from outside the cluster.
+#   Pod IP      given to each pod by the CNI (Calico), from the pod range: 10.244.x.x. Changes when the pod
+#               is replaced.
+#   ClusterIP   a Service's VIRTUAL IP from a separate service range (10.96.0.0/12 in minikube): 10.97.177.89.
+#               No machine or network card has it; it exists only as kube-proxy rules on each node, so it
+#               only works from inside the cluster.
+#   How many of each: node IP = one per node. Pod IP = one per pod (pods on the same node do NOT share it;
+#   only the containers INSIDE one pod share their pod's IP). ClusterIP = one per Service, cluster-wide:
+#   the same value on every node, because kube-proxy writes the same rules on all of them.
+#   NodePort uses the NODE IP: <node IP>:30080 -> kube-proxy rules on that node -> a ready pod IP.
+#   For HTTP from outside you normally don't use one LoadBalancer per Service: one Ingress/Gateway (a
+#   single load balancer that routes by hostname and path) sits in front of many ClusterIP Services.
+
+# ----------------------------------------------------------------------------------------------------
+# CLUSTERIP: the normal, internal Service. Other pods call http://web (same namespace) or
+# http://web.workloads.svc.cluster.local (from anywhere in the cluster).
+# Every Service gets its own ClusterIP, and that's normal: it costs nothing. It's not a machine or a load
+# balancer, just a free number from a big range (10.96.0.0/12 = about a million addresses) plus a few
+# kube-proxy rules on each node. Even Kubernetes' own parts have one: `kubectl get svc -A` shows
+# `kubernetes` (the API server, 10.96.0.1) and `kube-dns` (10.96.0.10, the DNS server every pod uses).
+# ----------------------------------------------------------------------------------------------------
+apiVersion: v1                 # Service is one of the original "core" objects
+kind: Service
+metadata:
+  name: web                    # becomes the DNS name: web.workloads.svc.cluster.local
+  namespace: workloads         # a Service only selects pods in its own namespace
+spec:
+  type: ClusterIP              # the default; written out here to be explicit
+  selector:                    # WHICH pods get the traffic: every Ready pod with ALL these labels.
+    app: web                   # matches the label in the `web` Deployment's pod template
+  ports:
+    - name: http               # optional label for the port; required when a Service has several ports
+      port: 80                 # the port CLIENTS use: http://web:80
+      targetPort: 80           # the port the CONTAINER listens on. Can differ: port 80 -> targetPort 8080
+      protocol: TCP            # the default
+---
+# ----------------------------------------------------------------------------------------------------
+# NODEPORT: the same pods, also reachable from outside through a fixed port on every node.
+# Rarely used directly in production (odd port numbers, nodes come and go), but it's the building block
+# that LoadBalancer Services and many ingress setups use underneath.
+# ----------------------------------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-nodeport
+  namespace: workloads
+spec:
+  type: NodePort
+  selector:
+    app: web                   # the same pods as above: several Services may point at the same pods
+  ports:
+    - name: http
+      port: 80                 # still gets a ClusterIP with port 80 inside the cluster, as before...
+      targetPort: 80
+      nodePort: 30080          # ...plus port 30080 on every node. Leave it out and Kubernetes picks a free one
+                               # (30000-32767). Every node forwards it, even nodes with no web pod on them
